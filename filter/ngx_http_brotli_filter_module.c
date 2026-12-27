@@ -28,53 +28,54 @@
 
 typedef struct {
 #if (NGX_EXPR)
-    ngx_array_t  *enable;
-    ngx_array_t  *level;
-    ngx_array_t  *min_length;
-    ngx_array_t  *max_length;
+    ngx_array_t               *enable;
+    ngx_array_t               *level;
+    ngx_array_t               *min_length;
+    ngx_array_t               *max_length;
 #else
-    ngx_flag_t    enable;
-    ngx_int_t     level;
-    size_t        min_length;
-    size_t        max_length;
+    ngx_flag_t                 enable;
+    ngx_int_t                  level;
+    size_t                     min_length;
+    size_t                     max_length;
 #endif
-    ngx_hash_t    types;
-    ngx_array_t  *types_keys;
-    ngx_array_t  *bypass;
-    ngx_bufs_t    bufs;
-    ngx_flag_t    no_buffer;
-    size_t        postpone;
-    size_t        window;
+    ngx_hash_t                 types;
+    ngx_array_t               *types_keys;
+    ngx_array_t               *bypass;
+    ngx_bufs_t                 bufs;
+    ngx_flag_t                 no_buffer;
+    size_t                     postpone;
+    size_t                     window;
 } ngx_http_brotli_conf_t;
 
 
 typedef struct {
-    ngx_http_request_t      *request;
-    ngx_http_brotli_conf_t  *conf;
-    ngx_event_t             *event;
-    ngx_chain_t             *in;
-    ngx_chain_t            **last_in;
-    ngx_chain_t             *out;
-    ngx_chain_t            **last_out;
-    ngx_chain_t             *free;
-    ngx_chain_t             *busy;
-    ngx_buf_t               *in_buf;
-    ngx_buf_t               *out_buf;
-    BrotliEncoderState      *state;
-    off_t                    content_length;
-    off_t                    bytes_in;
-    off_t                    bytes_out;
-    size_t                   input;
-    size_t                   limit;
-    size_t                   postponed;
-    ngx_int_t                level;
-    ngx_uint_t               bufs;
-    ngx_uint_t               calls;
-    ngx_uint_t               operation;
-    unsigned                 initialized:1;
-    unsigned                 buffering:1;
-    unsigned                 done:1;
-    unsigned                 success:1;
+    ngx_http_request_t        *request;
+    ngx_event_t               *event;
+    ngx_http_event_handler_pt  writer;
+    ngx_http_brotli_conf_t    *conf;
+    ngx_chain_t               *in;
+    ngx_chain_t              **last_in;
+    ngx_chain_t               *out;
+    ngx_chain_t              **last_out;
+    ngx_chain_t               *free;
+    ngx_chain_t               *busy;
+    ngx_buf_t                 *in_buf;
+    ngx_buf_t                 *out_buf;
+    BrotliEncoderState        *state;
+    off_t                      content_length;
+    off_t                      bytes_in;
+    off_t                      bytes_out;
+    size_t                     input;
+    size_t                     limit;
+    size_t                     postponed;
+    ngx_int_t                  level;
+    ngx_uint_t                 bufs;
+    ngx_uint_t                 calls;
+    ngx_uint_t                 operation;
+    unsigned                   initialized:1;
+    unsigned                   buffering:1;
+    unsigned                   done:1;
+    unsigned                   success:1;
 } ngx_http_brotli_ctx_t;
 
 
@@ -85,9 +86,12 @@ static ngx_int_t ngx_http_brotli_queue(ngx_http_brotli_ctx_t *ctx,
     ngx_chain_t *in);
 static void ngx_http_brotli_release_input(ngx_http_brotli_ctx_t *ctx);
 static ngx_int_t ngx_http_brotli_get_buffer(ngx_http_brotli_ctx_t *ctx);
+static ngx_buf_t *ngx_http_brotli_control_buf(ngx_pool_t *pool,
+    ngx_buf_t *src);
 static ngx_int_t ngx_http_brotli_output(ngx_http_brotli_ctx_t *ctx);
 static ngx_int_t ngx_http_brotli_post(ngx_http_brotli_ctx_t *ctx);
 static void ngx_http_brotli_handler(ngx_event_t *ev);
+static void ngx_http_brotli_write(ngx_http_request_t *r);
 static void ngx_http_brotli_cleanup(void *data);
 static ngx_int_t ngx_http_brotli_init(ngx_http_brotli_ctx_t *ctx);
 static ngx_int_t ngx_http_brotli_process(ngx_http_brotli_ctx_t *ctx);
@@ -478,11 +482,15 @@ ngx_http_brotli_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                     ctx->operation = NGX_HTTP_BROTLI_PROCESS;
                 }
 
-                if (ngx_buf_size(ctx->in_buf) == 0
-                    && ctx->operation == NGX_HTTP_BROTLI_PROCESS)
-                {
-                    ngx_http_brotli_release_input(ctx);
-                    continue;
+                if (ngx_buf_size(ctx->in_buf) == 0) {
+                    if (ctx->operation == NGX_HTTP_BROTLI_PROCESS) {
+                        ngx_http_brotli_release_input(ctx);
+                        continue;
+                    }
+
+                    /* The caller may reuse the buffer while we are blocked. */
+
+                    ctx->in_buf = &ngx_http_brotli_empty_buf;
                 }
             }
 
@@ -686,6 +694,17 @@ ngx_http_brotli_queue(ngx_http_brotli_ctx_t *ctx, ngx_chain_t *in)
             }
         }
 
+        if (size == 0) {
+            if (!b->flush && !b->last_buf) {
+                continue;
+            }
+
+            b = ngx_http_brotli_control_buf(pool, b);
+            if (b == NULL) {
+                return NGX_ERROR;
+            }
+        }
+
         cl = ngx_alloc_chain_link(pool);
         if (cl == NULL) {
             return NGX_ERROR;
@@ -759,6 +778,27 @@ ngx_http_brotli_get_buffer(ngx_http_brotli_ctx_t *ctx)
 }
 
 
+/* A tagged empty buffer can be recycled while its control flags are pending. */
+
+static ngx_buf_t *
+ngx_http_brotli_control_buf(ngx_pool_t *pool, ngx_buf_t *src)
+{
+    ngx_buf_t  *b;
+
+    b = ngx_calloc_buf(pool);
+    if (b == NULL) {
+        return NULL;
+    }
+
+    b->sync = 1;
+    b->flush = src->flush;
+    b->last_buf = src->last_buf;
+    b->last_in_chain = src->last_in_chain;
+
+    return b;
+}
+
+
 static ngx_int_t
 ngx_http_brotli_output(ngx_http_brotli_ctx_t *ctx)
 {
@@ -770,15 +810,24 @@ ngx_http_brotli_output(ngx_http_brotli_ctx_t *ctx)
     }
 
     if (ctx->out_buf->pos == ctx->out_buf->last) {
-        ctx->out_buf->temporary = 0;
-        ctx->out_buf->sync = 1;
+        cl->buf = ngx_http_brotli_control_buf(ctx->request->pool,
+                                              ctx->out_buf);
+        if (cl->buf == NULL) {
+            return NGX_ERROR;
+        }
+
+        ctx->out_buf->flush = 0;
+        ctx->out_buf->last_buf = 0;
+        ctx->out_buf->last_in_chain = 0;
+
+    } else {
+        cl->buf = ctx->out_buf;
+        ctx->out_buf = NULL;
     }
 
-    cl->buf = ctx->out_buf;
     cl->next = NULL;
     *ctx->last_out = cl;
     ctx->last_out = &cl->next;
-    ctx->out_buf = NULL;
 
     return NGX_OK;
 }
@@ -815,6 +864,8 @@ ngx_http_brotli_post(ngx_http_brotli_ctx_t *ctx)
 static void
 ngx_http_brotli_handler(ngx_event_t *ev)
 {
+    ngx_int_t               rc;
+    ngx_event_t            *wev;
     ngx_connection_t       *c;
     ngx_http_request_t     *r;
     ngx_http_brotli_ctx_t  *ctx;
@@ -828,8 +879,107 @@ ngx_http_brotli_handler(ngx_event_t *ev)
 
     ngx_http_set_log_request(c->log, r);
 
-    r->write_event_handler(r);
+    wev = c->write;
+
+    if (r->upstream != NULL
+        && r->upstream->cleanup != NULL && r->upstream->buffering
+        && !c->error && !wev->timedout)
+    {
+        if (wev->ready && !wev->delayed) {
+            rc = ngx_http_brotli_body_filter(r, NULL);
+
+            if (rc == NGX_ERROR) {
+                ctx->done = 1;
+                c->error = 1;
+
+                if (ctx->writer != NULL
+                    && r->write_event_handler == ngx_http_brotli_write)
+                {
+                    r->write_event_handler = ctx->writer;
+                }
+
+                ctx->writer = NULL;
+
+                if (r->upstream->buffering && r->upstream->pipe != NULL) {
+                    r->upstream->pipe->downstream_error = 1;
+                    if (r == c->data) {
+                        r->write_event_handler(r);
+                    }
+                    ngx_http_run_posted_requests(c);
+                    return;
+                }
+
+                r->main->count++;
+                ngx_http_finalize_request(r, NGX_ERROR);
+                ngx_http_run_posted_requests(c);
+                return;
+            }
+
+            if (rc == NGX_AGAIN && wev->ready && !wev->delayed
+                && !ctx->event->posted && !ctx->done
+                && (ctx->in_buf != NULL || ctx->in != NULL
+                    || ctx->busy != NULL))
+            {
+                c->buffered |= NGX_HTTP_GZIP_BUFFERED;
+                ngx_post_event(ctx->event, &ngx_posted_next_events);
+            }
+        }
+
+        if ((!wev->ready || wev->delayed) && !ctx->event->posted
+            && !ctx->done && ctx->writer == NULL
+            && (ctx->in_buf != NULL || ctx->in != NULL
+                || ctx->busy != NULL))
+        {
+            ctx->writer = r->write_event_handler;
+            r->write_event_handler = ngx_http_brotli_write;
+        }
+    }
+
+    if (r == c->data) {
+        r->write_event_handler(r);
+    }
+
     ngx_http_run_posted_requests(c);
+}
+
+
+static void
+ngx_http_brotli_write(ngx_http_request_t *r)
+{
+    ngx_event_t            *wev;
+    ngx_http_brotli_ctx_t  *ctx;
+
+    wev = r->connection->write;
+    ctx = ngx_http_get_module_ctx(r, ngx_http_brotli_filter_module);
+
+    if (ctx == NULL || ctx->writer == NULL) {
+        r->write_event_handler = ngx_http_request_empty_handler;
+        r->connection->error = 1;
+
+        if (r->upstream != NULL && r->upstream->cleanup != NULL) {
+            r->main->count++;
+        }
+
+        ngx_http_finalize_request(r, NGX_ERROR);
+        return;
+    }
+
+    if (!wev->ready || wev->delayed) {
+        ctx->writer(r);
+        return;
+    }
+
+    r->write_event_handler = ctx->writer;
+    ctx->writer = NULL;
+
+    if (!ctx->done && !wev->timedout && !r->connection->error
+        && (ctx->in_buf != NULL || ctx->in != NULL || ctx->busy != NULL))
+    {
+        r->connection->buffered |= NGX_HTTP_GZIP_BUFFERED;
+        ngx_post_event(ctx->event, &ngx_posted_next_events);
+    }
+
+    r->write_event_handler(r);
 }
 
 
@@ -837,6 +987,14 @@ static void
 ngx_http_brotli_cleanup(void *data)
 {
     ngx_http_brotli_ctx_t  *ctx = data;
+
+    if (ctx->writer != NULL && ctx->request != NULL
+        && ctx->request->write_event_handler == ngx_http_brotli_write)
+    {
+        ctx->request->write_event_handler = ctx->writer;
+    }
+
+    ctx->writer = NULL;
 
     if (ctx->event && ctx->event->posted) {
         ngx_delete_posted_event(ctx->event);
